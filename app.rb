@@ -19,6 +19,12 @@ rescue PG::Error => e
   halt 500, json({ error: "Database connection failed: #{e.message}" })
 end
 
+# Validate numeric ID
+def validate_numeric_id(id)
+  return false if !id || id.to_s.empty?
+  id.to_i.to_s == id.to_s && id.to_i > 0
+end
+
 # Configure Sinatra
 set :port, ENV['PORT'] || 8000
 set :bind, '0.0.0.0'
@@ -29,9 +35,14 @@ get '/health' do
     conn = db_connection
     conn.exec('SELECT 1')
     conn.close
+
     json({ status: 'healthy', service: 'Ruby Books API' })
   rescue PG::Error => e
     halt 500, json({ status: 'unhealthy', error: 'Database connection failed' })
+
+    json({ status: 'healthy', service: 'Ruby Books API', database: 'connected' })
+  rescue PG::Error => e
+    halt 503, json({ status: 'unhealthy', service: 'Ruby Books API', database: 'disconnected', error: e.message })
   end
 end
 
@@ -39,6 +50,7 @@ end
 get '/books' do
   content_type :json
   
+  conn = nil
   begin
     conn = db_connection
     result = conn.exec('SELECT * FROM books ORDER BY id')
@@ -51,6 +63,7 @@ get '/books' do
         published_year: row['published_year'].to_i
       }
     end
+    
     json({ books: books, count: books.length })
   ensure
     conn.close if conn
@@ -67,6 +80,11 @@ get '/books/:id' do
     halt 400, json({ error: 'Book ID must be a positive integer' })
   end
   
+  unless validate_numeric_id(book_id)
+    halt 400, json({ error: 'Invalid ID format. ID must be a positive integer' })
+  end
+  
+  conn = nil
   begin
     conn = db_connection
     result = conn.exec_params('SELECT * FROM books WHERE id = $1', [book_id])
@@ -122,6 +140,15 @@ post '/books' do
     halt 400, json({ error: 'Published year must be a non-negative integer' })
   end
   
+  if published_year && !published_year.is_a?(Integer)
+    halt 400, json({ error: 'Published year must be a number' })
+  end
+  
+  if isbn && isbn.to_s.length > 13
+    halt 400, json({ error: 'ISBN must not exceed 13 characters' })
+  end
+  
+  conn = nil
   begin
     conn = db_connection
     result = conn.exec_params(
@@ -140,6 +167,8 @@ post '/books' do
     
     status 201
     json({ message: 'Book created successfully', book: new_book })
+  rescue PG::UniqueViolation
+    halt 400, json({ error: 'ISBN already exists' })
   ensure
     conn.close if conn
   end
@@ -153,6 +182,8 @@ put '/books/:id' do
   # Validate ID is a positive integer
   if book_id !~ /^\d+$/ || book_id.to_i <= 0
     halt 400, json({ error: 'Book ID must be a positive integer' })
+  unless validate_numeric_id(book_id)
+    halt 400, json({ error: 'Invalid ID format. ID must be a positive integer' })
   end
   
   begin
@@ -188,6 +219,24 @@ put '/books/:id' do
     halt 400, json({ error: 'Published year must be a non-negative integer' })
   end
   
+  # Validate required fields
+  if !title || title.to_s.strip.empty?
+    halt 400, json({ error: 'Title is required' })
+  end
+  
+  if !author || author.to_s.strip.empty?
+    halt 400, json({ error: 'Author is required' })
+  end
+  
+  if published_year && !published_year.is_a?(Integer)
+    halt 400, json({ error: 'Published year must be a number' })
+  end
+  
+  if isbn && isbn.to_s.length > 13
+    halt 400, json({ error: 'ISBN must not exceed 13 characters' })
+  end
+  
+  conn = nil
   begin
     conn = db_connection
     
@@ -212,6 +261,8 @@ put '/books/:id' do
     }
     
     json({ message: 'Book updated successfully', book: updated_book })
+  rescue PG::UniqueViolation
+    halt 400, json({ error: 'ISBN already exists' })
   ensure
     conn.close if conn
   end
@@ -227,6 +278,11 @@ delete '/books/:id' do
     halt 400, json({ error: 'Book ID must be a positive integer' })
   end
   
+  unless validate_numeric_id(book_id)
+    halt 400, json({ error: 'Invalid ID format. ID must be a positive integer' })
+  end
+  
+  conn = nil
   begin
     conn = db_connection
     
@@ -247,6 +303,66 @@ end
 # PATCH not allowed
 patch '/books/:id' do
   halt 405, json({ error: 'Method Not Allowed' })
+# Partial update (PATCH) a book
+patch '/books/:id' do
+  content_type :json
+  book_id = params['id']
+  
+  unless validate_numeric_id(book_id)
+    halt 400, json({ error: 'Invalid ID format. ID must be a positive integer' })
+  end
+  
+  begin
+    request_body = JSON.parse(request.body.read)
+  rescue JSON::ParserError
+    halt 400, json({ error: 'Invalid JSON format' })
+  end
+  
+  # Validate field types if provided
+  if request_body['published_year'] && !request_body['published_year'].is_a?(Integer)
+    halt 400, json({ error: 'Published year must be a number' })
+  end
+  
+  if request_body['isbn'] && request_body['isbn'].to_s.length > 13
+    halt 400, json({ error: 'ISBN must not exceed 13 characters' })
+  end
+  
+  conn = nil
+  begin
+    conn = db_connection
+    
+    # Check if book exists
+    check_result = conn.exec_params('SELECT * FROM books WHERE id = $1', [book_id])
+    if check_result.ntuples.zero?
+      halt 404, json({ error: 'Book not found' })
+    end
+    
+    current_book = check_result[0]
+    title = request_body['title'] || current_book['title']
+    author = request_body['author'] || current_book['author']
+    isbn = request_body['isbn'] || current_book['isbn']
+    published_year = request_body['published_year'] || current_book['published_year']
+    
+    result = conn.exec_params(
+      'UPDATE books SET title = $1, author = $2, isbn = $3, published_year = $4 WHERE id = $5 RETURNING *',
+      [title, author, isbn, published_year, book_id]
+    )
+    
+    row = result[0]
+    updated_book = {
+      id: row['id'].to_i,
+      title: row['title'],
+      author: row['author'],
+      isbn: row['isbn'],
+      published_year: row['published_year'].to_i
+    }
+    
+    json({ message: 'Book updated successfully', book: updated_book })
+  rescue PG::UniqueViolation
+    halt 400, json({ error: 'ISBN already exists' })
+  ensure
+    conn.close if conn
+  end
 end
 
 # Error handlers
