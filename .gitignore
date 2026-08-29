@@ -1,4 +1,3 @@
-.env
 keploy/
 Gemfile.lock
 *.gem
@@ -17,3 +16,5 @@ Gemfile.lock
 .DS_Store
 .env.example
 VALIDATION.md
+config.bat
+node_modules
